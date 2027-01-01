@@ -1,0 +1,18 @@
+# Build artifacts
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+build/
+.vs/
+
+# Runtime logs and captures
+*.log
+captures/
+
+# User-specific profiles (keep templates and examples tracked)
+profiles/*.ini
+!profiles/_TEMPLATE.ini.example
+!profiles/examples/*.ini

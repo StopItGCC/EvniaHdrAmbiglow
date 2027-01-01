@@ -1,0 +1,37 @@
+; Copy this file to <gamename>.ini inside .\profiles\ (the daemon hot-reloads changes every ~2s).
+; Any omitted [Color], [Hardware], or [Zones] key inherits defaults from ..\hdr_ambiglow.ini.
+
+[Profile]
+Name=Example Game
+; Comma-separated executable basenames (case-insensitive)
+Executables=ExampleGame.exe,ExampleGame-Win64-Shipping.exe
+Enabled=1
+
+[Color]
+Brightness=1.00
+Saturation=1.45
+Gamma=1.25
+BlackFloorNits=1.60
+Smooth=0.40
+Track=0.80
+
+[Hardware]
+EnableCenterSpine=1
+EnableBottomBar=1
+
+[Zones]
+; Optional per-zone override. Format: fx,fy,rx,ry,minX,maxX,minY,maxY (normalized 0.0..1.0)
+;   TL/TM/TR = top outer halo, BL/BM/BR = bottom bar/corners, VC = vertical centre spine
+;TL=0.08,0.24,0.16,0.24,0.00,0.42,0.00,0.50
+;TM=0.50,0.15,0.18,0.16,0.26,0.74,0.00,0.36
+;TR=0.85,0.24,0.16,0.24,0.58,0.92,0.00,0.50
+;BL=0.12,0.78,0.18,0.22,0.00,0.40,0.50,1.00
+;BM=0.50,0.76,0.18,0.18,0.28,0.72,0.56,0.98
+;BR=0.86,0.80,0.18,0.22,0.60,1.00,0.50,1.00
+;VC=0.50,0.48,0.13,0.30,0.34,0.66,0.12,0.88
+
+[Exclude]
+; Up to 16 HUD/UI exclusion rectangles (Rect1..Rect16). Format: x0,y0,x1,y1 (normalized 0.0..1.0)
+; Excluded pixels are baked out of the zone tap tables at profile switch (zero hot-loop cost).
+;Rect1=0.000,0.000,0.150,0.200
+;Rect2=0.850,0.000,1.000,0.250
