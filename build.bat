@@ -24,7 +24,7 @@ if errorlevel 1 exit /b 1
 
 echo.
 echo [1/2] Building HdrAmbiglow.exe (x64, native WinUSB, zero external DLLs)...
-cl /nologo /O2 /EHsc /std:c++17 src\hdr_ambiglow.cpp windowsapp.lib winusb.lib setupapi.lib ole32.lib /Fe:HdrAmbiglow.exe /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
+cl /nologo /O2 /EHsc /std:c++17 src\hdr_ambiglow.cpp windowsapp.lib winusb.lib setupapi.lib dxva2.lib ole32.lib /Fe:HdrAmbiglow.exe /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup
 if errorlevel 1 exit /b 1
 
 echo.

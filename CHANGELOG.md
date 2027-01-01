@@ -2,6 +2,19 @@
 
 All notable changes to **Evnia HDR Ambiglow** are documented here. Prior versions (`v1.0` – `v4.2`) were developed internally before the clean zero-DLL open-source `v5.0.0` release.
 
+## [5.0.1] — 2027-01-01 (OLED Pixel Refresh Hotfix)
+### Fixed
+- **Eliminated mid-Pixel-Refresh rainbow lightshow on QD-OLED panels:** During a Philips OLED Pixel Refresh, the monitor blanks the panel while Windows keeps DisplayPort active and USB standby keeps the ENE MCU powered. Previously the daemon kept streaming frames, parked `Direct46` in Static Mode `0x01`, and fought the scaler back on.
+- **Async VESA MCCS `VCP 0xD6` panel-power guard (`PanelPowerWatcher`):** Background `THREAD_PRIORITY_BELOW_NORMAL` watcher using built-in Windows `dxva2.dll` (zero external DLLs, zero 40 FPS stall, confirmation re-reads, and safe when OSD DDC/CI is disabled — never falsely blacks out non-DDC displays).
+- **Valid `0x0` `hPhysicalMonitor` handle fix:** Handles Windows' 0-based `GetPhysicalMonitorsFromHMONITOR` index (`0x0` checked against `INVALID_HANDLE_VALUE` rather than `nullptr`).
+- **True `0x00` `LEDOFF` sleep parking + active anti-rainbow clamp (`ParkLedsOffKeepOpen`):** Zeroes buffers and clamps channels to `LEDOFF` (keeping `CaptureE100` zeroed in capture mode on non-`A201` models) while keeping WinUSB open to immediately suppress ENE resets to `0x02` Rainbow mid-refresh or on post-refresh USB re-enumeration.
+- **Zero-fight scaler shutdown check (`ProbeSyncWait`):** Checks `VCP 0xD6` before re-enabling LEDs whenever all 3 channels suddenly drop to `0x00`.
+
+### Added
+- `[Hardware]` INI options: `PanelPowerGuard=1` and `PanelPowerPollMs=5000`.
+- CLI flag: `--no-power-guard`.
+- Live telemetry field `Pwr=<ON|OFF|MUTE|N/A>` in `ambiglow_live.log`.
+
 ## [5.0.0] — 2027-01-01 (First Open-Source Release)
 ### Added
 - **Native Windows x64 WinUSB transport (`src/winusb_ene.h`):** Communicates directly with the ENE Ambiglow MCU (`VID 0x0CF2`) using Windows' built-in `WINUSB.DLL` and `SETUPAPI.dll` — **zero third-party DLLs, zero Zadig, zero proprietary vendor dependencies**.

@@ -18,7 +18,7 @@ Built specifically to fix two major flaws in Philips' stock firmware/software on
 - **Per-game profiles (`profiles\*.ini`) with 2-second hot-reload** and **3-tier HUD/UI exclusion masking** — automatically avoids static minimaps, quest trackers, unit frames, and overlays with zero hot-loop overhead.
 - **Included `HdrCaptureAnalyzer.exe`** — full-res FP16 HDR capture & static HUD heatmap analyzer with `--auto-profile` support to generate new game profiles automatically.
 - **Windowless native daemon** (`/SUBSYSTEM:WINDOWS`) — ~34 MB RAM, <1% of 1 CPU core, no console box flash.
-- **Bulletproof power & mode recovery** — parks LEDs cleanly OFF on monitor sleep / QD-OLED pixel refresh / PC shutdown (`WM_ENDSESSION`), recovers automatically on wake (`GUID_CONSOLE_DISPLAY_STATE` + `GraphicsCaptureItem::Closed` + stale-frame watchdog), guards against mode drift, and **restores your previous OSD Ambiglow mode & colors on exit**.
+- **Bulletproof power & mode recovery** — monitors real panel power via async **VESA MCCS `VCP 0xD6`** (`dxva2.dll`, zero external DLLs) so LEDs clamp cleanly to `0x00` `LEDOFF` during **QD-OLED Pixel Refresh** / standby (with active anti-rainbow clamping if the MCU resets mid-refresh), parks OFF on PC shutdown (`WM_ENDSESSION`), recovers automatically on wake (`GUID_CONSOLE_DISPLAY_STATE` + `GraphicsCaptureItem::Closed` + stale-frame watchdog), guards against mode drift, and **restores your previous OSD Ambiglow mode & colors on exit**.
 - **Multi-model Evnia support** — reads the zone table directly from `0xE0A0`, supports both `0xC450` (Static buffer) and `0xE100` (Capture buffer) transports, and handles per-model color byte order (`RGB`, `RBG`, etc.).
 
 ---
@@ -50,7 +50,7 @@ Built specifically to fix two major flaws in Philips' stock firmware/software on
 ## Quick Start
 
 ### 1. Download or Build
-- **Pre-built (easiest):** Download `EvniaHdrAmbiglow-v5.0.0-win64.zip` from the [Releases](https://github.com/StopItGCC/EvniaHdrAmbiglow/releases) page and extract it anywhere (no external DLLs needed).
+- **Pre-built (easiest):** Download `EvniaHdrAmbiglow-v5.0.1-win64.zip` from the [Releases](https://github.com/StopItGCC/EvniaHdrAmbiglow/releases) page and extract it anywhere (no external DLLs needed).
 - **Build from source:** Run:
 ```bat
 build.bat
@@ -98,6 +98,9 @@ All defaults live in `hdr_ambiglow.ini` beside `HdrAmbiglow.exe`:
 | `[Hardware] Direct46` | `1` | `1` = full per-LED mode, `0` = legacy 7-zone `Mode 0x0B` fallback |
 | `[Hardware] CenterGain` | `1.35` | Gain multiplier for vertical centre spine (balances firmware scaling) |
 | `[Hardware] BottomGain` | `0.95` | Gain multiplier for bottom underside bar |
+| `[Hardware] ApplyDeltaThreshold` | `4` | Minimum RGB delta before legacy `0x0B` applies an update |
+| `[Hardware] PanelPowerGuard` | `1` | `1` = async `VCP 0xD6` OLED pixel-refresh / standby guard (`dxva2.dll`) |
+| `[Hardware] PanelPowerPollMs` | `5000` | Panel power polling interval in ms (`1000..60000`; `2000` while parked) |
 | `[Hardware] SpatialBlend` | `0.15` | Strip-local neighbor cohesion (`0.00..0.40`) |
 
 ---

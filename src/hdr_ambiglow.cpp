@@ -23,6 +23,8 @@
 #include <io.h>
 #include <tlhelp32.h>
 #include <wrl/client.h>
+#include <physicalmonitorenumerationapi.h>
+#include <lowlevelmonitorconfigurationapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +36,7 @@
 #include <cstring>
 #include <cwctype>
 #include <initializer_list>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -47,6 +50,7 @@
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "dxva2.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -117,6 +121,8 @@ struct AppConfig {
     std::string transportMode       = "auto";   // auto | static_c450 | capture_e100 | legacy_7zone
     std::string colorOrder          = "auto";   // auto | RGB | RBG | GRB | GBR | BRG | BGR
     int         applyDeltaThreshold = 4;
+    bool        panelPowerGuard     = true;
+    int         panelPowerPollMs    = 5000;
     bool        killEvniaOnStart    = true;
     bool        direct46            = true;
     float       centerGain          = 1.35f;
@@ -197,6 +203,8 @@ static void LoadConfigFromIni(AppConfig& cfg, const char* iniPath) {
     if (GetPrivateProfileStringA("Hardware", "ColorOrder", cfg.colorOrder.c_str(), buf, sizeof(buf), iniPath) > 0)
         cfg.colorOrder = TrimAscii(buf);
     cfg.applyDeltaThreshold = std::clamp((int)GetPrivateProfileIntA("Hardware", "ApplyDeltaThreshold", cfg.applyDeltaThreshold, iniPath), 1, 32);
+    cfg.panelPowerGuard     = GetPrivateProfileIntA("Hardware", "PanelPowerGuard", cfg.panelPowerGuard ? 1 : 0, iniPath) != 0;
+    cfg.panelPowerPollMs    = std::clamp((int)GetPrivateProfileIntA("Hardware", "PanelPowerPollMs", cfg.panelPowerPollMs, iniPath), 1000, 60000);
     cfg.killEvniaOnStart    = GetPrivateProfileIntA("Hardware", "KillEvniaOnStart", cfg.killEvniaOnStart ? 1 : 0, iniPath) != 0;
     cfg.direct46            = GetPrivateProfileIntA("Hardware", "Direct46", cfg.direct46 ? 1 : 0, iniPath) != 0;
     cfg.centerGain          = std::clamp(ReadIniFloat(iniPath, "Hardware", "CenterGain", cfg.centerGain), 0.20f, 2.50f);
@@ -661,6 +669,228 @@ static PacingPlan ComputeSubdividedPacing(const AppConfig& cfg, double refreshHz
     plan.framePeriod = std::chrono::microseconds((int64_t)std::llround(1000000.0 / plan.effectiveHz));
     return plan;
 }
+
+// ----------------- Async Panel Power Guard (VESA MCCS VCP 0xD6 via Dxva2.dll) -----------------
+struct PanelPowerWatcher {
+    std::atomic<bool>     stopFlag{ false };
+    std::atomic<bool>     enabled{ true };
+    std::atomic<int>      pollMs{ 5000 };
+    std::atomic<bool>     ddcEverWorked{ false };
+    std::atomic<bool>     panelOffByDdc{ false };
+    std::atomic<uint32_t> lastVcpD6{ 1 };
+    std::atomic<uint64_t> probeSeq{ 0 };
+    std::atomic<int>      stateCode{ 0 }; // 0=N/A, 1=ON, 2=OFF, 3=MUTE
+
+    std::mutex  monMtx;
+    HMONITOR    targetHMon = nullptr;
+    bool        monPathActive = false;
+
+    HANDLE      hTriggerEvt = nullptr;
+    HANDLE      hStopEvt = nullptr;
+    std::thread worker;
+
+    static void ReleasePhysMons(std::vector<PHYSICAL_MONITOR>& mons) {
+        if (!mons.empty()) {
+            DestroyPhysicalMonitors((DWORD)mons.size(), mons.data());
+            mons.clear();
+        }
+    }
+
+    static bool AcquirePhysMons(HMONITOR hMon, std::vector<PHYSICAL_MONITOR>& mons) {
+        ReleasePhysMons(mons);
+        if (!hMon) return false;
+        DWORD cnt = 0;
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &cnt) || cnt == 0) return false;
+        mons.resize(cnt);
+        if (!GetPhysicalMonitorsFromHMONITOR(hMon, cnt, mons.data())) {
+            mons.clear();
+            return false;
+        }
+        return true;
+    }
+
+    static bool ReadD6(const std::vector<PHYSICAL_MONITOR>& mons, DWORD& curOut) {
+        if (mons.empty() || mons[0].hPhysicalMonitor == INVALID_HANDLE_VALUE) return false;
+        MC_VCP_CODE_TYPE vct = MC_MOMENTARY;
+        DWORD cur = 0, mx = 0;
+        if (!GetVCPFeatureAndVCPFeatureReply(mons[0].hPhysicalMonitor, 0xD6, &vct, &cur, &mx)) {
+            return false;
+        }
+        curOut = cur;
+        return true;
+    }
+
+    void Start(HMONITOR hMon, bool pathActive, bool enable, int intervalMs) {
+        Stop();
+        enabled.store(enable);
+        pollMs.store(std::clamp(intervalMs, 1000, 60000));
+        if (!enable) {
+            stateCode.store(0);
+            panelOffByDdc.store(false);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(monMtx);
+            targetHMon = hMon;
+            monPathActive = pathActive;
+        }
+        stopFlag.store(false);
+        hTriggerEvt = CreateEventA(nullptr, FALSE, FALSE, nullptr); // auto-reset
+        hStopEvt    = CreateEventA(nullptr, TRUE, FALSE, nullptr);  // manual-reset
+        worker = std::thread([this]() { ThreadMain(); });
+        SetThreadPriority(worker.native_handle(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    void UpdateMonitor(HMONITOR hMon, bool pathActive) {
+        std::lock_guard<std::mutex> lk(monMtx);
+        bool changed = (targetHMon != hMon || monPathActive != pathActive);
+        targetHMon = hMon;
+        monPathActive = pathActive;
+        if (changed && hTriggerEvt) SetEvent(hTriggerEvt);
+    }
+
+    void RequestImmediateCheck() {
+        if (enabled.load() && hTriggerEvt) SetEvent(hTriggerEvt);
+    }
+
+    void ProbeSyncWait(int maxWaitMs) {
+        if (!enabled.load() || !worker.joinable()) return;
+        uint64_t before = probeSeq.load();
+        RequestImmediateCheck();
+        int waited = 0;
+        while (waited < maxWaitMs && probeSeq.load() == before && !stopFlag.load() && g_running.load()) {
+            Sleep(20);
+            waited += 20;
+        }
+    }
+
+    bool IsPanelOff() const {
+        return enabled.load() && panelOffByDdc.load();
+    }
+
+    const char* StateName() const {
+        switch (stateCode.load()) {
+        case 1:  return "ON";
+        case 2:  return "OFF";
+        case 3:  return "MUTE";
+        default: return "N/A";
+        }
+    }
+
+    void Stop() {
+        stopFlag.store(true);
+        if (hStopEvt) SetEvent(hStopEvt);
+        if (worker.joinable()) worker.join();
+        if (hTriggerEvt) { CloseHandle(hTriggerEvt); hTriggerEvt = nullptr; }
+        if (hStopEvt)    { CloseHandle(hStopEvt);    hStopEvt = nullptr; }
+    }
+
+    ~PanelPowerWatcher() {
+        Stop();
+    }
+
+private:
+    bool SleepStop(DWORD ms) const {
+        if (!hStopEvt) return stopFlag.load();
+        return WaitForSingleObject(hStopEvt, ms) == WAIT_OBJECT_0;
+    }
+
+    void ThreadMain() {
+        HMONITOR cachedHMon = nullptr;
+        std::vector<PHYSICAL_MONITOR> physMons;
+
+        while (!stopFlag.load()) {
+            HMONITOR hm = nullptr;
+            bool pathActive = false;
+            {
+                std::lock_guard<std::mutex> lk(monMtx);
+                hm = targetHMon;
+                pathActive = monPathActive;
+            }
+
+            if (!pathActive || g_consoleDisplayState.load() == 0 || !hm) {
+                ReleasePhysMons(physMons);
+                cachedHMon = nullptr;
+                probeSeq.fetch_add(1);
+                if (SleepStop(1000)) break;
+                continue;
+            }
+
+            if (hm != cachedHMon || physMons.empty()) {
+                cachedHMon = hm;
+                AcquirePhysMons(hm, physMons);
+            }
+
+            DWORD cur = 0;
+            bool ok = ReadD6(physMons, cur);
+
+            // Case 3: DDC read failed / NACKed — re-acquire handle once, wait 600 ms, retry
+            if (!ok) {
+                AcquirePhysMons(hm, physMons);
+                if (SleepStop(600)) break;
+                ok = ReadD6(physMons, cur);
+            }
+
+            if (ok && cur == 1) {
+                // Case 1: Panel reports ON
+                if (panelOffByDdc.load()) {
+                    if (SleepStop(400)) break;
+                    DWORD cur2 = 0;
+                    bool ok2 = ReadD6(physMons, cur2);
+                    if (ok2 && cur2 == 1) {
+                        ddcEverWorked.store(true);
+                        lastVcpD6.store(1);
+                        stateCode.store(1);
+                        if (panelOffByDdc.exchange(false) && g_hWakeEvent) SetEvent(g_hWakeEvent);
+                    }
+                } else {
+                    ddcEverWorked.store(true);
+                    lastVcpD6.store(1);
+                    stateCode.store(1);
+                }
+            } else if (ok && cur != 1) {
+                // Case 2: Panel reports Standby / Off (e.g. VCP 0xD6 == 4 or 5)
+                if (SleepStop(300)) break;
+                DWORD cur2 = 0;
+                bool ok2 = ReadD6(physMons, cur2);
+                if ((ok2 && cur2 != 1) || !ok2) {
+                    ddcEverWorked.store(true);
+                    lastVcpD6.store(ok2 ? cur2 : cur);
+                    stateCode.store(2);
+                    if (!panelOffByDdc.exchange(true) && g_hWakeEvent) SetEvent(g_hWakeEvent);
+                } else {
+                    ddcEverWorked.store(true);
+                    lastVcpD6.store(1);
+                    stateCode.store(1);
+                }
+            } else {
+                // Still failed after retry: ONLY treat as panel-off (MUTE) if DDC previously worked!
+                if (ddcEverWorked.load() && pathActive) {
+                    stateCode.store(3);
+                    if (!panelOffByDdc.exchange(true) && g_hWakeEvent) SetEvent(g_hWakeEvent);
+                } else {
+                    stateCode.store(0);
+                    panelOffByDdc.store(false);
+                }
+            }
+
+            probeSeq.fetch_add(1);
+
+            DWORD waitMs = (DWORD)pollMs.load();
+            if (panelOffByDdc.load()) {
+                waitMs = 2000;
+            } else if (!ddcEverWorked.load()) {
+                waitMs = 15000;
+            }
+
+            HANDLE waits[2] = { hStopEvt, hTriggerEvt };
+            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, waitMs);
+            if (wr == WAIT_OBJECT_0) break;
+        }
+
+        ReleasePhysMons(physMons);
+    }
+};
 
 // ----------------- ENE Ambiglow Register Constants -----------------
 enum class TransportMode {
@@ -1725,6 +1955,45 @@ struct EneController {
         return ok0 && okM && ok4 && ok5;
     }
 
+    void ParkLedsOffKeepOpen() {
+        if (!usb.IsOpen()) return;
+        std::vector<uint8_t> zeroBuf((size_t)std::max(totalLeds, 18) * 3, 0);
+        if (transport == TransportMode::CaptureE100) {
+            static const uint8_t kCapBlock[16] = {
+                0x01, 0x00, 0x02, 0x04, 0x00, 0x05, 0x00, 0x00,
+                0x00, 0x02, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x01
+            };
+            for (int c = 0; c < numControlBlocks; ++c) {
+                uint32_t base = evnia::kRegControlBase + (uint32_t)c * 0x10;
+                for (int b = 0; b < 16; ++b) WriteU8(base + (uint32_t)b, kCapBlock[b]);
+                if (c < 3) chMode[c] = 0x01;
+            }
+            WaitApplyClear(28);
+            usb.WriteRegs(REG_CAPTURE_FRAME, zeroBuf.data(), (uint32_t)totalLeds * 3);
+        } else {
+            WriteU8(REG_LIVING_SWITCH, 0x04);
+            usb.WriteRegs(REG_DIRECT_46LED, zeroBuf.data(), (uint32_t)totalLeds * 3);
+            usb.WriteRegs(REG_FOLLOW_ZONES6, zeroBuf.data(), 18);
+            usb.WriteRegs(REG_STATIC_CH0_RGB, zeroBuf.data(), 12);
+            for (int c = 0; c < numControlBlocks; ++c) {
+                uint32_t base = evnia::kRegControlBase + (uint32_t)c * 0x10;
+                WriteU8(base + 0x00, 0x00);
+                WriteU8(base + 0x01, 0x00); // LEDOFF
+                WriteU8(base + 0x09, 0x00);
+                WriteU8(base + 0x0F, 0x01); // APPLY
+                if (c < 3) chMode[c] = 0x00;
+            }
+            WaitApplyClear(28);
+        }
+        memset(lastZones18, 0, sizeof(lastZones18));
+        memset(lastSpine3, 0, sizeof(lastSpine3));
+        lastDirectFrame.assign((size_t)totalLeds * 3, 0);
+        offStreak[0] = offStreak[1] = offStreak[2] = 0;
+        hasLast = false;
+        hasLastDirect = false;
+        modesModified = true;
+    }
+
     void ParkLedsOffAndClose() {
         if (usb.IsOpen()) {
             std::vector<uint8_t> zeroBuf((size_t)std::max(totalLeds, 18) * 3, 0);
@@ -2002,7 +2271,7 @@ struct DxgiCapture {
 };
 
 static void PrintUsage() {
-    printf("HdrAmbiglow.exe v5.0 (reads hdr_ambiglow.ini + profiles\\*.ini)\n");
+    printf("HdrAmbiglow.exe v5.0.1 (reads hdr_ambiglow.ini + profiles\\*.ini)\n");
     printf("Options:\n");
     printf("  --console            Show live stats console window\n");
     printf("  --capture wgc|dxgi   Capture backend (default from INI: wgc)\n");
@@ -2023,6 +2292,7 @@ static void PrintUsage() {
     printf("  --no-center          Disable vertical centre spine\n");
     printf("  --no-bottom          Disable bottom underside bar\n");
     printf("  --no-mirror          Disable L<->R horizontal mirroring (legacy 7-zone)\n");
+    printf("  --no-power-guard     Disable VCP 0xD6 OLED pixel-refresh / panel-standby guard\n");
     printf("  --no-osd-restore     Park LEDs black on exit instead of restoring OSD snapshot\n");
     printf("  --frames N           Run N frames then exit (smoke test)\n");
     printf("  --test-zones | --test-split | --test-sweep | --test-46 | --test-46-grad | --test-solid R,G,B\n");
@@ -2089,6 +2359,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-bottom")                  cfg.enableBottom = false;
         else if (a == "--no-mirror")                  cfg.mirrorHorizontal = false;
         else if (a == "--no-ddc")                     {}
+        else if (a == "--no-power-guard")             cfg.panelPowerGuard = false;
         else if (a == "--no-osd-restore")             noOsdRestore = true;
         else if (a == "--test-zones")                 testZones = true;
         else if (a == "--test-split")                 testSplit = true;
@@ -2149,8 +2420,10 @@ int main(int argc, char** argv) {
     };
 
     LiveLogger logger;
+    PanelPowerWatcher powerWatcher;
 
     auto cleanupAndExit = [&](int code) -> int {
+        powerWatcher.Stop();
         logger.Close();
         if (g_hShutdownDoneEvent) SetEvent(g_hShutdownDoneEvent);
         if (g_msgHwnd) PostMessageW(g_msgHwnd, WM_CLOSE, 0, 0);
@@ -2587,6 +2860,7 @@ int main(int argc, char** argv) {
     };
 
     PacingPlan pacing = ComputeSubdividedPacing(cfg, mon.refreshHz);
+    powerWatcher.Start(mon.hMon, mon.matchedActivePath, cfg.panelPowerGuard, cfg.panelPowerPollMs);
 
     GameProfile defaultProfile;
     std::vector<GameProfile> gameProfiles;
@@ -2664,6 +2938,7 @@ int main(int argc, char** argv) {
     int captures = 0;
     int reasserts = 0;
     int usbFailStreak = 0;
+    int sleepUsbFailStreak = 0;
     bool firstFrame = true;
     bool displaySleeping = (!mon.matchedActivePath || g_consoleDisplayState.load() == 0);
     char lastReReason[64] = "none";
@@ -2681,6 +2956,7 @@ int main(int argc, char** argv) {
     auto lastWatchdogCheck = std::chrono::steady_clock::now();
     auto lastProfilePollTime = std::chrono::steady_clock::now();
     auto lastProfileReloadTime = std::chrono::steady_clock::now();
+    auto lastSleepReopenTime = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 
     while (shouldContinue()) {
         auto t0 = std::chrono::steady_clock::now();
@@ -2754,6 +3030,7 @@ int main(int argc, char** argv) {
                                 updated.height != mon.height || updated.hdrActive != mon.hdrActive);
             mon = updated;
             pacing = ComputeSubdividedPacing(cfg, mon.refreshHz);
+            powerWatcher.UpdateMonitor(mon.hMon, mon.matchedActivePath);
             if (!wasMatched && mon.matchedActivePath && !consoleOff) {
                 wokeSignal = true;
             }
@@ -2762,10 +3039,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Park LEDs cleanly in 0x00 LEDOFF while monitor is powered off / sleeping / KVM-disconnected
-        if (consoleOff || !mon.matchedActivePath) {
+        // Park LEDs cleanly in 0x00 LEDOFF while monitor is powered off / sleeping / pixel-refreshing / KVM-disconnected
+        bool panelOffByDdc = powerWatcher.IsPanelOff();
+        bool shouldParkOff = consoleOff || !mon.matchedActivePath || panelOffByDdc;
+        if (shouldParkOff) {
             if (!displaySleeping) {
                 displaySleeping = true;
+                sleepUsbFailStreak = 0;
                 capReset();
                 memset(target, 0, sizeof(target));
                 memset(smoothed, 0, sizeof(smoothed));
@@ -2775,21 +3055,55 @@ int main(int argc, char** argv) {
                 std::fill(smoothedDirect.begin(), smoothedDirect.end(), RGBf{});
                 std::fill(directBytes.begin(), directBytes.end(), (uint8_t)0);
                 if (ene.IsOpen()) {
-                    if (useDirect) {
-                        ene.InitUsbControlDirect();
-                        ene.WriteDirectFrame(directBytes.data(), (uint32_t)directBytes.size(), true);
-                    } else {
-                        ene.InitUsbControl();
-                    }
+                    ene.ParkLedsOffKeepOpen();
                 }
-                char sleepLine[256]{};
+                char sleepLine[320]{};
                 SYSTEMTIME stS{};
                 GetLocalTime(&stS);
                 snprintf(sleepLine, sizeof(sleepLine),
-                         "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | DISPLAY-OFF: Panel asleep/offline (console=%d activePath=%d); LEDs parked OFF.\n",
+                         "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | DISPLAY-OFF: Panel asleep/pixel-refresh (console=%d activePath=%d ddcPower=%s); LEDs clamped OFF.\n",
                          stS.wYear, stS.wMonth, stS.wDay, stS.wHour, stS.wMinute, stS.wSecond,
-                         GetCurrentProcessId(), g_consoleDisplayState.load(), mon.matchedActivePath ? 1 : 0);
+                         GetCurrentProcessId(), g_consoleDisplayState.load(), mon.matchedActivePath ? 1 : 0,
+                         powerWatcher.StateName());
                 logger.WriteLine(sleepLine);
+            } else {
+                // Active anti-rainbow clamp while parked (defeats ENE resets to 0x02 Rainbow mid-pixel-refresh)
+                if (ene.IsOpen()) {
+                    uint8_t r23 = 0xFF, fm[3]{ 0xFF, 0xFF, 0xFF }, busy[3]{ 0, 0, 0 };
+                    if (ene.ReadModesAndApplyFlags(r23, fm, busy)) {
+                        sleepUsbFailStreak = 0;
+                        bool drifted = (ene.transport == TransportMode::CaptureE100)
+                            ? (fm[0] != 0x01 || fm[1] != 0x01 || fm[2] != 0x01)
+                            : (r23 != 0x04 || fm[0] != 0x00 || fm[1] != 0x00 || fm[2] != 0x00);
+                        if (drifted) {
+                            ene.ParkLedsOffKeepOpen();
+                            ++reasserts;
+                            snprintf(lastReReason, sizeof(lastReReason), "SLEEP-RAINBOW-CLAMPED");
+                            char clampLine[320]{};
+                            SYSTEMTIME stC{};
+                            GetLocalTime(&stC);
+                            snprintf(clampLine, sizeof(clampLine),
+                                     "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | DISPLAY-OFF: Clamped ENE reset (23=%02X M=%02X,%02X,%02X) back to OFF (ddcPower=%s, Re=%d).\n",
+                                     stC.wYear, stC.wMonth, stC.wDay, stC.wHour, stC.wMinute, stC.wSecond,
+                                     GetCurrentProcessId(), r23, fm[0], fm[1], fm[2], powerWatcher.StateName(), reasserts);
+                            logger.WriteLine(clampLine);
+                        }
+                    } else {
+                        ++sleepUsbFailStreak;
+                        if (sleepUsbFailStreak >= 3) {
+                            ene.CloseHandleOnly();
+                            sleepUsbFailStreak = 0;
+                        }
+                    }
+                } else if ((t0 - lastSleepReopenTime) >= std::chrono::milliseconds(1000)) {
+                    lastSleepReopenTime = t0;
+                    if (ene.ReopenQuiet(cfg)) {
+                        ene.ParkLedsOffKeepOpen();
+                        sleepUsbFailStreak = 0;
+                        ++reasserts;
+                        snprintf(lastReReason, sizeof(lastReReason), "SLEEP-USB-CLAMPED");
+                    }
+                }
             }
             sleepInterruptible(500);
             continue;
@@ -2797,6 +3111,9 @@ int main(int argc, char** argv) {
 
         if (displaySleeping) {
             displaySleeping = false;
+            sleepUsbFailStreak = 0;
+            sleepInterruptible(350);
+            if (!shouldContinue()) break;
             wokeSignal = true;
             needCapReinit = true;
         }
@@ -2997,6 +3314,15 @@ int main(int argc, char** argv) {
                         ? (fm[0] != 0x01 || fm[1] != 0x01 || fm[2] != 0x01)
                         : (r23 != 0x04 || fm[0] != expM[0] || fm[1] != expM[1] || fm[2] != expM[2]);
                     if (drift) {
+                        powerWatcher.RequestImmediateCheck();
+                        // Zero-fight Pixel Refresh guard: if all 3 channels dropped to 0x00,
+                        // verify VCP 0xD6 before re-enabling LEDs!
+                        if (cfg.panelPowerGuard && fm[0] == 0x00 && fm[1] == 0x00 && fm[2] == 0x00) {
+                            powerWatcher.ProbeSyncWait(800);
+                            if (powerWatcher.IsPanelOff()) {
+                                continue;
+                            }
+                        }
                         snprintf(lastReReason, sizeof(lastReReason), "PRE-23=%02X M=(%02X,%02X,%02X)!=exp(%02X,%02X,%02X)",
                                  r23, fm[0], fm[1], fm[2], expM[0], expM[1], expM[2]);
                         if (ene.transport == TransportMode::CaptureE100) {
@@ -3090,7 +3416,7 @@ int main(int argc, char** argv) {
                     snprintf(line, sizeof(line),
                              "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | Mode=%s-%dLED | Profile=%s | Format=%s | Hz=%.1f FPS=%d Div=%d | Frames=%d Caps=%d Err=%d | Lit=%d/%d | "
                              "L=(%u,%u,%u) TL=(%u,%u,%u) TR=(%u,%u,%u) R=(%u,%u,%u) SP_T=(%u,%u,%u) SP_B=(%u,%u,%u) BL=(%u,%u,%u) BR=(%u,%u,%u) | "
-                             "HW[23=%02X ChM=(%02X,%02X,%02X) Re=%d LastRe=%s]\n",
+                             "Pwr=%s | HW[23=%02X ChM=(%02X,%02X,%02X) Re=%d LastRe=%s]\n",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                              GetCurrentProcessId(), mon.hdrActive ? "HDR" : "SDR", directCount, activeProfileName.c_str(), fmtStr,
                              mon.refreshHz, pacing.effectiveFpsInt, pacing.divisor,
@@ -3103,23 +3429,25 @@ int main(int argc, char** argv) {
                              lp(29,0), lp(29,1), lp(29,2),
                              lp(33,0), lp(33,1), lp(33,2),
                              lp(44,0), lp(44,1), lp(44,2),
+                             powerWatcher.StateName(),
                              hw23, hwM[0], hwM[1], hwM[2],
                              reasserts, lastReReason);
                 } else if (useDirect) {
                     snprintf(line, sizeof(line),
                              "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | Mode=%s-%dLED | Profile=%s | Format=%s | Hz=%.1f FPS=%d Div=%d | Frames=%d Caps=%d Err=%d | Lit=%d/%d | "
-                             "HW[23=%02X ChM=(%02X,%02X,%02X) Re=%d LastRe=%s]\n",
+                             "Pwr=%s | HW[23=%02X ChM=(%02X,%02X,%02X) Re=%d LastRe=%s]\n",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                              GetCurrentProcessId(), mon.hdrActive ? "HDR" : "SDR", directCount, activeProfileName.c_str(), fmtStr,
                              mon.refreshHz, pacing.effectiveFpsInt, pacing.divisor,
                              framesSent, captures, writeErrors, litZones, directCount,
+                             powerWatcher.StateName(),
                              hw23, hwM[0], hwM[1], hwM[2],
                              reasserts, lastReReason);
                 } else {
                     snprintf(line, sizeof(line),
                              "%04u-%02u-%02u %02u:%02u:%02u | PID=%lu | Mode=%s | Profile=%s | Format=%s | Hz=%.1f FPS=%d Div=%d | Frames=%d Caps=%d Err=%d | Lit=%d/7 | "
                              "TL=(%u,%u,%u) TM=(%u,%u,%u) TR=(%u,%u,%u) BL=(%u,%u,%u) BM=(%u,%u,%u) BR=(%u,%u,%u) VC=(%u,%u,%u) | "
-                             "HW[23=%02X 26=%02X ChM=(%02X,%02X,%02X) E9TL=(%u,%u,%u) E9TR=(%u,%u,%u) VC=(%u,%u,%u) Re=%d LastRe=%s]\n",
+                             "Pwr=%s | HW[23=%02X 26=%02X ChM=(%02X,%02X,%02X) E9TL=(%u,%u,%u) E9TR=(%u,%u,%u) VC=(%u,%u,%u) Re=%d LastRe=%s]\n",
                              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                              GetCurrentProcessId(), mon.hdrActive ? "HDR" : "SDR", activeProfileName.c_str(), fmtStr,
                              mon.refreshHz, pacing.effectiveFpsInt, pacing.divisor,
@@ -3131,6 +3459,7 @@ int main(int argc, char** argv) {
                              zones6RGB[12], zones6RGB[13], zones6RGB[14],
                              zones6RGB[15], zones6RGB[16], zones6RGB[17],
                              spineRGB[0], spineRGB[1], spineRGB[2],
+                             powerWatcher.StateName(),
                              hw23, hw26, hwM[0], hwM[1], hwM[2],
                              hwTL[0], hwTL[1], hwTL[2], hwTR[0], hwTR[1], hwTR[2], hwVC[0], hwVC[1], hwVC[2],
                              reasserts, lastReReason);
